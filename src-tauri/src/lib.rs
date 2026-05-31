@@ -1,7 +1,13 @@
 use base64::{engine::general_purpose, Engine as _};
-use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba};
+use image::{codecs::png::{CompressionType, FilterType, PngEncoder}, DynamicImage, GenericImageView, ImageBuffer, ImageEncoder, Rgba};
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// ── Shared types ─────────────────────────────────────────────
 
 #[derive(serde::Serialize)]
 pub struct ProcessResult {
@@ -16,6 +22,8 @@ struct ProgressPayload {
     filename: String,
 }
 
+// ── PNG helpers ──────────────────────────────────────────────
+
 fn encode_png(img: &DynamicImage) -> Result<String, String> {
     let mut bytes = Vec::new();
     img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
@@ -23,33 +31,81 @@ fn encode_png(img: &DynamicImage) -> Result<String, String> {
     Ok(general_purpose::STANDARD.encode(&bytes))
 }
 
-fn apply_mask(input: &DynamicImage, mask: &DynamicImage, invert: bool) -> DynamicImage {
+// Save PNG with fast compression (slightly bigger files, much faster encode).
+fn save_png_fast(rgba: &image::RgbaImage, path: &Path) -> Result<(), String> {
+    use std::io::BufWriter;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let buf  = BufWriter::new(file);
+    let enc  = PngEncoder::new_with_quality(buf, CompressionType::Fast, FilterType::Sub);
+    let (w, h) = rgba.dimensions();
+    enc.write_image(rgba.as_raw(), w, h, image::ColorType::Rgba8.into())
+        .map_err(|e| e.to_string())
+}
+
+// ── Core mask logic ───────────────────────────────────────────
+// Takes a pre-converted RGBA8 mask buffer (already sized to the input).
+// Uses raw slice arithmetic to avoid per-pixel bounds checks.
+fn blend_raw(input_raw: &[u8], mask_raw: &[u8], invert: bool) -> Vec<u8> {
+    let n = input_raw.len();
+    let mut out = vec![0u8; n];
+    // Process 4 bytes (one RGBA pixel) at a time
+    let mut i = 0usize;
+    while i + 3 < n {
+        let mask_a = if invert { 255 - mask_raw[i + 3] } else { mask_raw[i + 3] };
+        out[i]     = input_raw[i];
+        out[i + 1] = input_raw[i + 1];
+        out[i + 2] = input_raw[i + 2];
+        out[i + 3] = (input_raw[i + 3] as u32 * mask_a as u32 / 255) as u8;
+        i += 4;
+    }
+    out
+}
+
+fn apply_mask_cached(
+    input: &DynamicImage,
+    mask_cache: &Mutex<HashMap<(u32, u32), Arc<image::RgbaImage>>>,
+    base_mask: &image::RgbaImage,
+    base_dims: (u32, u32),
+    invert: bool,
+) -> DynamicImage {
     let (w, h) = input.dimensions();
 
+    // Get (or create) a version of the mask sized to match this input
+    let mask_rgba: Arc<image::RgbaImage> = {
+        let mut cache = mask_cache.lock().unwrap();
+        cache.entry((w, h)).or_insert_with(|| {
+            if (w, h) == base_dims {
+                Arc::new(base_mask.clone())
+            } else {
+                let resized = DynamicImage::ImageRgba8(base_mask.clone())
+                    .resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+                Arc::new(resized.to_rgba8())
+            }
+        }).clone()
+    };
+
+    let input_rgba = input.to_rgba8();
+    let out_raw    = blend_raw(input_rgba.as_raw(), mask_rgba.as_raw(), invert);
+    let out_buf    = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, out_raw).unwrap();
+    DynamicImage::ImageRgba8(out_buf)
+}
+
+// Old single-image apply_mask (used by preview commands)
+fn apply_mask(input: &DynamicImage, mask: &DynamicImage, invert: bool) -> DynamicImage {
+    let (w, h) = input.dimensions();
     let mask_sized = if mask.dimensions() != (w, h) {
         mask.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
     } else {
         mask.clone()
     };
-
     let input_rgba = input.to_rgba8();
-    let mask_rgba = mask_sized.to_rgba8();
-    let mut out = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(w, h);
-
-    for y in 0..h {
-        for x in 0..w {
-            let ip = input_rgba.get_pixel(x, y);
-            let mp = mask_rgba.get_pixel(x, y);
-            let mask_a = if invert { 255 - mp[3] } else { mp[3] };
-            let alpha = ((ip[3] as u32 * mask_a as u32) / 255) as u8;
-            out.put_pixel(x, y, Rgba([ip[0], ip[1], ip[2], alpha]));
-        }
-    }
-
-    DynamicImage::ImageRgba8(out)
+    let mask_rgba  = mask_sized.to_rgba8();
+    let out_raw    = blend_raw(input_rgba.as_raw(), mask_rgba.as_raw(), invert);
+    let out_buf    = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, out_raw).unwrap();
+    DynamicImage::ImageRgba8(out_buf)
 }
 
-// --- Commands ---
+// ── Tauri commands ────────────────────────────────────────────
 
 #[tauri::command]
 fn pick_folder() -> Option<String> {
@@ -90,26 +146,24 @@ fn list_pngs(folder: String) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 fn get_image_thumbnail(path: String, max_size: u32) -> Result<String, String> {
-    let img = image::open(&path).map_err(|e| format!("Erro ao abrir {}: {}", path, e))?;
+    let img   = image::open(&path).map_err(|e| format!("Erro ao abrir {}: {}", path, e))?;
     let thumb = img.thumbnail(max_size, max_size);
     encode_png(&thumb)
 }
 
 #[tauri::command]
 fn get_image_base64(path: String) -> Result<String, String> {
-    let img = image::open(&path).map_err(|e| format!("Erro ao abrir {}: {}", path, e))?;
-    // Limit preview to 600px
+    let img     = image::open(&path).map_err(|e| format!("Erro ao abrir {}: {}", path, e))?;
     let preview = img.thumbnail(600, 600);
     encode_png(&preview)
 }
 
 #[tauri::command]
 fn preview_masked(input_path: String, mask_path: String, invert: bool) -> Result<String, String> {
-    let input = image::open(&input_path).map_err(|e| format!("Erro na entrada: {}", e))?;
-    let mask = image::open(&mask_path).map_err(|e| format!("Erro no molde: {}", e))?;
+    let input  = image::open(&input_path).map_err(|e| format!("Erro na entrada: {}", e))?;
+    let mask   = image::open(&mask_path).map_err(|e| format!("Erro no molde: {}", e))?;
     let result = apply_mask(&input, &mask, invert);
-    let preview = result.thumbnail(600, 600);
-    encode_png(&preview)
+    encode_png(&result.thumbnail(600, 600))
 }
 
 #[tauri::command]
@@ -122,60 +176,78 @@ async fn process_all(
 ) -> Result<ProcessResult, String> {
     use tauri::Emitter;
 
-    let mask = image::open(&mask_path).map_err(|e| format!("Erro ao abrir molde: {}", e))?;
+    let mask      = image::open(&mask_path).map_err(|e| format!("Erro ao abrir molde: {}", e))?;
+    let base_mask = Arc::new(mask.to_rgba8());
+    let base_dims = mask.dimensions();
+
     std::fs::create_dir_all(&output_folder).map_err(|e| e.to_string())?;
 
-    let pngs = list_pngs(input_folder)?;
+    let pngs  = list_pngs(input_folder)?;
     let total = pngs.len();
-    let mut processed = 0usize;
-    let mut errors = Vec::new();
 
-    for (i, png_path) in pngs.iter().enumerate() {
-        let filename = Path::new(png_path)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+    // Shared state across rayon threads
+    let processed   = Arc::new(AtomicUsize::new(0));
+    let errors      = Arc::new(Mutex::new(Vec::<String>::new()));
+    // Mask resize cache: one resized mask per unique input resolution
+    let mask_cache  = Arc::new(Mutex::new(HashMap::<(u32,u32), Arc<image::RgbaImage>>::new()));
 
-        let _ = window.emit(
-            "progress",
-            ProgressPayload {
-                current: i,
-                total,
-                filename: filename.clone(),
-            },
-        );
+    // Pre-populate cache with the base size so it's never re-computed
+    mask_cache.lock().unwrap().insert(base_dims, base_mask.clone());
 
-        match image::open(png_path) {
-            Ok(input) => {
-                let result = apply_mask(&input, &mask, invert);
-                let out_path = Path::new(&output_folder).join(&filename);
-                match result.save(&out_path) {
-                    Ok(_) => processed += 1,
-                    Err(e) => errors.push(format!("{}: {}", filename, e)),
+    // Move everything into blocking thread so rayon doesn't stall tokio
+    let window2       = window.clone();
+    let errors2       = errors.clone();
+    let processed2    = processed.clone();
+    let mask_cache2   = mask_cache.clone();
+    let base_mask2    = base_mask.clone();
+    let output_folder2 = output_folder.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        pngs.par_iter().for_each(|png_path| {
+            let filename = Path::new(png_path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+
+            match image::open(png_path) {
+                Ok(input) => {
+                    let result   = apply_mask_cached(&input, &mask_cache2, &base_mask2, base_dims, invert);
+                    let out_path = Path::new(&output_folder2).join(&filename);
+                    let rgba     = result.to_rgba8();
+                    match save_png_fast(&rgba, &out_path) {
+                        Ok(_) => {
+                            let n = processed2.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = window2.emit("progress", ProgressPayload {
+                                current: n,
+                                total,
+                                filename: filename.clone(),
+                            });
+                        }
+                        Err(e) => errors2.lock().unwrap().push(format!("{}: {}", filename, e)),
+                    }
                 }
+                Err(e) => errors2.lock().unwrap().push(format!("{}: {}", filename, e)),
             }
-            Err(e) => errors.push(format!("{}: {}", filename, e)),
-        }
-    }
+        });
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let _ = window.emit(
-        "progress",
-        ProgressPayload {
-            current: total,
-            total,
-            filename: String::new(),
-        },
-    );
+    // Final progress tick
+    let _ = window.emit("progress", ProgressPayload {
+        current: total, total, filename: String::new(),
+    });
 
-    Ok(ProcessResult { processed, errors })
+    let n   = processed.load(Ordering::Relaxed);
+    let err = errors.lock().unwrap().clone();
+    Ok(ProcessResult { processed: n, errors: err })
 }
+
+// ── Image info / file utils ───────────────────────────────────
 
 #[derive(serde::Serialize)]
-struct ImageInfo {
-    width: u32,
-    height: u32,
-}
+struct ImageInfo { width: u32, height: u32 }
 
 #[tauri::command]
 fn get_image_info(path: String) -> Result<ImageInfo, String> {
@@ -202,14 +274,11 @@ fn save_mask_png(base64_data: String, output_path: String) -> Result<(), String>
 #[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    std::process::Command::new("explorer").arg(&path).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
+
+// ── App entry ─────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
