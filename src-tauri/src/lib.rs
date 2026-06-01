@@ -25,8 +25,11 @@ struct ProgressPayload {
 // ── PNG helpers ──────────────────────────────────────────────
 
 fn encode_png(img: &DynamicImage) -> Result<String, String> {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
     let mut bytes = Vec::new();
-    img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+    PngEncoder::new_with_quality(Cursor::new(&mut bytes), CompressionType::Fast, FilterType::Sub)
+        .write_image(rgba.as_raw(), w, h, image::ColorType::Rgba8.into())
         .map_err(|e| e.to_string())?;
     Ok(general_purpose::STANDARD.encode(&bytes))
 }
@@ -159,11 +162,17 @@ fn get_image_base64(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn get_image_base64_full(path: String) -> Result<String, String> {
+    let img = image::open(&path).map_err(|e| format!("Erro ao abrir {}: {}", path, e))?;
+    encode_png(&img)
+}
+
+#[tauri::command]
 fn preview_masked(input_path: String, mask_path: String, invert: bool) -> Result<String, String> {
     let input  = image::open(&input_path).map_err(|e| format!("Erro na entrada: {}", e))?;
     let mask   = image::open(&mask_path).map_err(|e| format!("Erro no molde: {}", e))?;
     let result = apply_mask(&input, &mask, invert);
-    encode_png(&result.thumbnail(600, 600))
+    encode_png(&result)
 }
 
 #[tauri::command]
@@ -290,6 +299,7 @@ pub fn run() {
             list_pngs,
             get_image_thumbnail,
             get_image_base64,
+            get_image_base64_full,
             get_image_info,
             preview_masked,
             process_all,

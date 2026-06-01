@@ -54,7 +54,7 @@ export function MaskEditor({ onMaskSaved }) {
     region: { segs: [], closed: false },
     mode:   'mask',  // 'mask' | 'region'
     history: [],
-    placing: false, hovered: null, moving: null,
+    placing: false, hovered: null, moving: null, movingAll: null,
     cursor: { x: 0, y: 0 }, alt: false,
     targetOp: 0.85, templateOp: 0.50,
   })
@@ -121,7 +121,7 @@ export function MaskEditor({ onMaskSaved }) {
   const pickTemplate = async () => {
     const path = await invoke('pick_file')
     if (!path) return
-    const b64 = await invoke('get_image_base64', { path })
+    const b64 = await invoke('get_image_base64_full', { path })
     loadImg(b64, templateImgRef)
     setTemplateLabel(path.split(/[\\/]/).pop())
   }
@@ -146,6 +146,17 @@ export function MaskEditor({ onMaskSaved }) {
       close:  PX_CLOSE  / sc,
       hit:    PX_HIT    / sc,
     }
+  }
+
+  // ── Point-in-path test (image-space) ────────────────────
+  const isInsideActivePath = pos => {
+    const act = active()
+    if (!act.closed || act.segs.length < 3) return false
+    const tmp = document.createElement('canvas')
+    tmp.width = Math.max(1, dims.w); tmp.height = Math.max(1, dims.h)
+    const ctx = tmp.getContext('2d')
+    tracePath(ctx, act.segs, true)
+    return ctx.isPointInPath(pos.x, pos.y)
   }
 
   // ── Hit testing (active path only) ───────────────────────
@@ -241,6 +252,7 @@ export function MaskEditor({ onMaskSaved }) {
 
     ctx.clearRect(0, 0, W, H)
     ctx.save()
+    ctx.imageSmoothingEnabled = scale < 1.5
     ctx.setTransform(scale, 0, 0, scale, ox, oy)
     const iW = dims.w, iH = dims.h
 
@@ -370,7 +382,13 @@ export function MaskEditor({ onMaskSaved }) {
 
     if (act.closed) {
       const h = hitTest(pos)
-      if (!h) return
+      if (!h) {
+        if (isInsideActivePath(pos)) {
+          pushHistory()
+          S.current.movingAll = { startX: pos.x, startY: pos.y, origSegs: clone(act.segs) }
+        }
+        return
+      }
       if (e.altKey && h.part==='anchor') { convertPoint(h.idx); return }
       pushHistory(); S.current.moving = h; return
     }
@@ -408,6 +426,19 @@ export function MaskEditor({ onMaskSaved }) {
       return
     }
 
+    if (S.current.movingAll) {
+      const mv = S.current.movingAll
+      const dx = pos.x - mv.startX, dy = pos.y - mv.startY
+      act.segs.forEach((seg, i) => {
+        const orig = mv.origSegs[i]
+        seg.x = orig.x + dx; seg.y = orig.y + dy
+        if (orig.hoX !== undefined) { seg.hoX = orig.hoX + dx; seg.hoY = orig.hoY + dy }
+        if (orig.hiX !== undefined) { seg.hiX = orig.hiX + dx; seg.hiY = orig.hiY + dy }
+      })
+      canvasRef.current.style.cursor = 'grabbing'
+      return
+    }
+
     if (act.closed && moving) {
       const seg = act.segs[moving.idx]
       if (moving.part==='anchor') {
@@ -426,9 +457,18 @@ export function MaskEditor({ onMaskSaved }) {
     }
 
     S.current.hovered = hitTest(pos)
+    const cv = canvasRef.current
+    if (spaceRef.current) cv.style.cursor = 'grab'
+    else if (act.closed && !S.current.hovered && isInsideActivePath(pos)) cv.style.cursor = 'move'
+    else cv.style.cursor = 'crosshair'
   }
 
-  const onMouseUp = () => { panRef.current.active=false; S.current.placing=false; S.current.moving=null }
+  const onMouseUp = () => {
+    panRef.current.active = false; S.current.placing = false
+    S.current.moving = null; S.current.movingAll = null
+    const cv = canvasRef.current
+    if (cv) cv.style.cursor = spaceRef.current ? 'grab' : 'crosshair'
+  }
 
   // ── Keyboard ─────────────────────────────────────────────
   useEffect(() => {
@@ -523,12 +563,12 @@ export function MaskEditor({ onMaskSaved }) {
 
   const hints = {
     mask: closed
-      ? 'Máscara — editar: mover ponto/handle · Alt+clique=converter suave↔canto · Alt+handle=independente · Ctrl+Z'
+      ? 'Máscara — arrastar dentro=mover tudo · mover ponto/handle · Alt+clique=converter · Ctrl+Z'
       : segCount===0
         ? 'Máscara — Clique=canto · Clique+arrastar=bezier · Alt+clique=converter · Enter=fechar'
         : `Máscara — ${segCount} pto(s) · clique no ⊙ para fechar · Backspace=apaga último · Esc=resetar`,
     region: closed
-      ? 'Região — editar pontos/handles (fora desta região o pixel é preservado) · Alt+clique=converter · Ctrl+Z'
+      ? 'Região — arrastar dentro=mover tudo · (fora desta região o pixel é preservado) · Alt+clique=converter · Ctrl+Z'
       : segCount===0
         ? 'Região de interação — Clique=ponto · Clique+arrastar=bezier · Enter=fechar'
         : `Região — ${segCount} pto(s) · clique no ⊙ para fechar · Backspace=apaga · Esc=resetar`,
@@ -590,7 +630,7 @@ export function MaskEditor({ onMaskSaved }) {
         <canvas
           ref={canvasRef}
           className="mask-canvas"
-          style={{ cursor: panRef.current?.active ? 'grabbing' : spaceRef.current ? 'grab' : 'crosshair', display:'block', width:'100%', height:'100%' }}
+          style={{ display:'block', width:'100%', height:'100%' }}
           onMouseDown={onMouseDown}
           onMouseMove={onMouseMove}
           onMouseUp={onMouseUp}

@@ -1,10 +1,122 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { MaskEditor } from './MaskEditor'
 import './App.css'
 
 const MAX_GRID = 200
+
+// ── Zoomable image with wheel zoom + drag pan ────────────────
+function ZoomableImage({ src, alt = '', checker = false }) {
+  const containerRef = useRef(null)
+  const natRef = useRef({ w: 0, h: 0 })
+  const [tf, setTf] = useState(null)
+  const panning = useRef(false)
+  const lastMouse = useRef({ x: 0, y: 0 })
+
+  const computeFit = useCallback(() => {
+    const c = containerRef.current
+    if (!c || !natRef.current.w) return null
+    const cw = c.clientWidth, ch = c.clientHeight
+    const { w: iw, h: ih } = natRef.current
+    const scale = Math.min(cw / iw, ch / ih) * 0.95
+    return { scale, x: (cw - iw * scale) / 2, y: (ch - ih * scale) / 2 }
+  }, [])
+
+  const fit = useCallback(() => { const t = computeFit(); if (t) setTf(t) }, [computeFit])
+
+  useEffect(() => { setTf(null); natRef.current = { w: 0, h: 0 } }, [src])
+
+  const onImgLoad = e => {
+    natRef.current = { w: e.target.naturalWidth, h: e.target.naturalHeight }
+    fit()
+  }
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const handler = e => {
+      e.preventDefault()
+      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
+      const rect = el.getBoundingClientRect()
+      const cx = e.clientX - rect.left, cy = e.clientY - rect.top
+      setTf(prev => {
+        if (!prev) return prev
+        const ns = Math.max(0.05, Math.min(64, prev.scale * factor))
+        const r = ns / prev.scale
+        return { scale: ns, x: cx - (cx - prev.x) * r, y: cy - (cy - prev.y) * r }
+      })
+    }
+    el.addEventListener('wheel', handler, { passive: false })
+    return () => el.removeEventListener('wheel', handler)
+  }, [])
+
+  const zoomBy = factor => {
+    const c = containerRef.current
+    if (!c) return
+    const cx = c.clientWidth / 2, cy = c.clientHeight / 2
+    setTf(prev => {
+      if (!prev) return prev
+      const ns = Math.max(0.05, Math.min(64, prev.scale * factor))
+      const r = ns / prev.scale
+      return { scale: ns, x: cx - (cx - prev.x) * r, y: cy - (cy - prev.y) * r }
+    })
+  }
+
+  const onDown = e => { if (e.button !== 0) return; panning.current = true; lastMouse.current = { x: e.clientX, y: e.clientY } }
+  const onMove = e => {
+    if (!panning.current) return
+    const dx = e.clientX - lastMouse.current.x, dy = e.clientY - lastMouse.current.y
+    lastMouse.current = { x: e.clientX, y: e.clientY }
+    setTf(prev => prev ? { ...prev, x: prev.x + dx, y: prev.y + dy } : prev)
+  }
+  const onUp = () => { panning.current = false }
+
+  const zoomPct = tf ? Math.round(tf.scale * 100) : 100
+
+  return (
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <div
+        ref={containerRef}
+        className={checker ? 'checker' : ''}
+        style={{ width: '100%', height: '100%', overflow: 'hidden', cursor: 'grab', position: 'relative' }}
+        onMouseDown={onDown}
+        onMouseMove={onMove}
+        onMouseUp={onUp}
+        onMouseLeave={onUp}
+      >
+        {src && (
+          <img
+            key={src}
+            src={src}
+            alt={alt}
+            onLoad={onImgLoad}
+            draggable={false}
+            style={tf ? {
+              position: 'absolute', left: 0, top: 0,
+              transform: `translate(${tf.x}px,${tf.y}px) scale(${tf.scale})`,
+              transformOrigin: '0 0',
+              imageRendering: tf.scale >= 1.5 ? 'pixelated' : 'auto',
+              userSelect: 'none', pointerEvents: 'none',
+            } : {
+              position: 'absolute', maxWidth: '95%', maxHeight: '95%',
+              top: '50%', left: '50%', transform: 'translate(-50%,-50%)',
+            }}
+          />
+        )}
+        {!src && <div className="empty-state" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{alt || '—'}</div>}
+      </div>
+      {tf && (
+        <div className="zoom-bar">
+          <button className="zoom-btn" onClick={() => zoomBy(1 / 1.25)}>−</button>
+          <span className="zoom-pct">{zoomPct}%</span>
+          <button className="zoom-btn" onClick={() => zoomBy(1.25)}>+</button>
+          <button className="zoom-btn zoom-fit" onClick={fit} title="Encaixar">⊡</button>
+        </div>
+      )}
+    </div>
+  )
+}
 
 function Checker({ children, className = '' }) {
   return <div className={`checker ${className}`}>{children}</div>
@@ -60,6 +172,8 @@ export default function App() {
   const [inputImages, setInputImages] = useState([])
   const [outputImages, setOutputImages] = useState([])
   const [maskB64, setMaskB64] = useState(null)
+  const [maskFullB64, setMaskFullB64] = useState(null)
+  const [selectedFullB64, setSelectedFullB64] = useState(null)
 
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [previewB64, setPreviewB64] = useState(null)
@@ -103,13 +217,25 @@ export default function App() {
     return () => { cancelled = true }
   }, [inputFolder])
 
-  // load mask preview
+  // load mask preview (thumbnail for MaskEditor ref, full-res for template tab)
   useEffect(() => {
     if (!maskPath) return
     invoke('get_image_base64', { path: maskPath })
       .then(b64 => setMaskB64(`data:image/png;base64,${b64}`))
       .catch(console.error)
+    invoke('get_image_base64_full', { path: maskPath })
+      .then(b64 => setMaskFullB64(`data:image/png;base64,${b64}`))
+      .catch(console.error)
   }, [maskPath])
+
+  // load full-res selected image for preview tab
+  useEffect(() => {
+    const img = inputImages[selectedIdx]
+    if (!img) { setSelectedFullB64(null); return }
+    invoke('get_image_base64_full', { path: img.path })
+      .then(b64 => setSelectedFullB64(`data:image/png;base64,${b64}`))
+      .catch(console.error)
+  }, [selectedIdx, inputImages])
 
   // generate preview on selection or mask change
   useEffect(() => {
@@ -264,7 +390,8 @@ export default function App() {
             ))}
           </div>
 
-          <div className="tab-content">
+          {/* Scrollable grid tabs */}
+          <div className="tab-content" style={{ display: ['input', 'output'].includes(tab) ? undefined : 'none' }}>
             {tab === 'input' && (
               <ThumbGrid
                 images={inputImages}
@@ -273,67 +400,6 @@ export default function App() {
                 emptyMsg="Selecione a pasta de entrada para visualizar os PNGs"
               />
             )}
-
-            {tab === 'template' && (
-              <div className="center-panel">
-                {maskB64
-                  ? <Checker className="preview-checker"><img src={maskB64} alt="Molde" /></Checker>
-                  : <div className="empty-state">Selecione o PNG molde</div>
-                }
-              </div>
-            )}
-
-            {tab === 'preview' && (
-              <div className="preview-panel">
-                <div className="before-after">
-                  <div className="ba-item">
-                    <span className="ba-label">Original</span>
-                    <Checker className="preview-checker">
-                      {inputImages[selectedIdx]
-                        ? <img src={inputImages[selectedIdx].thumbnail} alt="original" />
-                        : <div className="empty-state">—</div>
-                      }
-                    </Checker>
-                  </div>
-                  <div className="ba-arrow">→</div>
-                  <div className="ba-item">
-                    <span className="ba-label">Com máscara</span>
-                    <Checker className="preview-checker">
-                      {previewLoading && <div className="spin-wrap"><div className="spinner" /></div>}
-                      {!previewLoading && previewB64 && <img src={previewB64} alt="masked" />}
-                      {!previewLoading && !previewB64 && <div className="empty-state">Selecione entrada e molde</div>}
-                    </Checker>
-                  </div>
-                </div>
-
-                {inputImages.length > 0 && (
-                  <div className="strip">
-                    {inputImages.map((img, i) => (
-                      <div
-                        key={img.path}
-                        className={`strip-item ${selectedIdx === i ? 'selected' : ''}`}
-                        onClick={() => setSelectedIdx(i)}
-                      >
-                        <img src={img.thumbnail} alt="" />
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {tab === 'draw' && (
-              <MaskEditor
-                onMaskSaved={(path) => {
-                  setMaskPath(path)
-                  invoke('get_image_base64', { path })
-                    .then(b64 => setMaskB64(`data:image/png;base64,${b64}`))
-                    .catch(console.error)
-                  setTab('template')
-                }}
-              />
-            )}
-
             {tab === 'output' && (
               <ThumbGrid
                 images={outputImages}
@@ -342,6 +408,73 @@ export default function App() {
                 emptyMsg="Processe os arquivos para ver os resultados aqui"
               />
             )}
+          </div>
+
+          {/* Template tab — full height, zoomable */}
+          <div style={{ flex: 1, display: tab === 'template' ? 'flex' : 'none', overflow: 'hidden', minHeight: 0 }}>
+            {maskFullB64
+              ? <ZoomableImage src={maskFullB64} alt="Molde" checker />
+              : <div className="empty-state" style={{ width: '100%' }}>Selecione o PNG molde</div>
+            }
+          </div>
+
+          {/* Preview tab — full height, zoomable */}
+          <div style={{ flex: 1, display: tab === 'preview' ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden', minHeight: 0 }}>
+            <div className="before-after" style={{ flex: 1, minHeight: 0, padding: '8px 12px 0' }}>
+              <div className="ba-item" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="ba-label">Original</span>
+                <div style={{ flex: 1, minHeight: 0, borderRadius: 8, overflow: 'hidden' }}>
+                  <ZoomableImage
+                    src={selectedFullB64}
+                    alt="Selecione uma imagem de entrada"
+                    checker
+                  />
+                </div>
+              </div>
+              <div className="ba-arrow" style={{ flexShrink: 0 }}>→</div>
+              <div className="ba-item" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="ba-label">Com máscara</span>
+                <div style={{ flex: 1, minHeight: 0, borderRadius: 8, overflow: 'hidden', position: 'relative' }}>
+                  {previewLoading
+                    ? <div className="checker" style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><div className="spinner" /></div>
+                    : <ZoomableImage
+                        src={previewB64}
+                        alt="Selecione entrada e molde"
+                        checker
+                      />
+                  }
+                </div>
+              </div>
+            </div>
+            {inputImages.length > 0 && (
+              <div className="strip" style={{ padding: '6px 12px' }}>
+                {inputImages.map((img, i) => (
+                  <div
+                    key={img.path}
+                    className={`strip-item ${selectedIdx === i ? 'selected' : ''}`}
+                    onClick={() => setSelectedIdx(i)}
+                  >
+                    <img src={img.thumbnail} alt="" />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Always mounted — preserves drawing state between tab switches */}
+          <div style={{ flex: 1, display: tab === 'draw' ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden', minHeight: 0, padding: '12px 12px 6px' }}>
+            <MaskEditor
+              onMaskSaved={(path) => {
+                setMaskPath(path)
+                invoke('get_image_base64', { path })
+                  .then(b64 => setMaskB64(`data:image/png;base64,${b64}`))
+                  .catch(console.error)
+                invoke('get_image_base64_full', { path })
+                  .then(b64 => setMaskFullB64(`data:image/png;base64,${b64}`))
+                  .catch(console.error)
+                setTab('template')
+              }}
+            />
           </div>
         </main>
       </div>
