@@ -175,40 +175,45 @@ fn preview_masked(input_path: String, mask_path: String, invert: bool) -> Result
     encode_png(&result)
 }
 
+/// Live preview from an in-memory mask (base64 PNG) — used by "Criar Molde".
 #[tauri::command]
-async fn process_all(
+fn preview_masked_b64(input_path: String, mask_b64: String, invert: bool) -> Result<String, String> {
+    let input = image::open(&input_path).map_err(|e| format!("Erro na entrada: {}", e))?;
+    let bytes = general_purpose::STANDARD.decode(&mask_b64).map_err(|e| e.to_string())?;
+    let mask  = image::load_from_memory(&bytes).map_err(|e| format!("Erro no molde: {}", e))?;
+    let result = apply_mask(&input, &mask, invert);
+    encode_png(&result)
+}
+
+// ── Shared processing core (accepts a loaded DynamicImage mask) ──
+async fn process_all_inner(
     window: tauri::WebviewWindow,
     input_folder: String,
-    mask_path: String,
+    mask: DynamicImage,
     output_folder: String,
     invert: bool,
 ) -> Result<ProcessResult, String> {
     use tauri::Emitter;
 
-    let mask      = image::open(&mask_path).map_err(|e| format!("Erro ao abrir molde: {}", e))?;
     let base_mask = Arc::new(mask.to_rgba8());
-    let base_dims = mask.dimensions();
+    let base_dims = base_mask.dimensions();
 
     std::fs::create_dir_all(&output_folder).map_err(|e| e.to_string())?;
 
     let pngs  = list_pngs(input_folder)?;
     let total = pngs.len();
 
-    // Shared state across rayon threads
-    let processed   = Arc::new(AtomicUsize::new(0));
-    let errors      = Arc::new(Mutex::new(Vec::<String>::new()));
-    // Mask resize cache: one resized mask per unique input resolution
-    let mask_cache  = Arc::new(Mutex::new(HashMap::<(u32,u32), Arc<image::RgbaImage>>::new()));
+    let processed    = Arc::new(AtomicUsize::new(0));
+    let errors       = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mask_cache   = Arc::new(Mutex::new(HashMap::<(u32,u32), Arc<image::RgbaImage>>::new()));
 
-    // Pre-populate cache with the base size so it's never re-computed
     mask_cache.lock().unwrap().insert(base_dims, base_mask.clone());
 
-    // Move everything into blocking thread so rayon doesn't stall tokio
-    let window2       = window.clone();
-    let errors2       = errors.clone();
-    let processed2    = processed.clone();
-    let mask_cache2   = mask_cache.clone();
-    let base_mask2    = base_mask.clone();
+    let window2        = window.clone();
+    let errors2        = errors.clone();
+    let processed2     = processed.clone();
+    let mask_cache2    = mask_cache.clone();
+    let base_mask2     = base_mask.clone();
     let output_folder2 = output_folder.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -243,7 +248,6 @@ async fn process_all(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Final progress tick
     let _ = window.emit("progress", ProgressPayload {
         current: total, total, filename: String::new(),
     });
@@ -251,6 +255,35 @@ async fn process_all(
     let n   = processed.load(Ordering::Relaxed);
     let err = errors.lock().unwrap().clone();
     Ok(ProcessResult { processed: n, errors: err })
+}
+
+#[tauri::command]
+async fn process_all(
+    window: tauri::WebviewWindow,
+    input_folder: String,
+    mask_path: String,
+    output_folder: String,
+    invert: bool,
+) -> Result<ProcessResult, String> {
+    let mask = image::open(&mask_path).map_err(|e| format!("Erro ao abrir molde: {}", e))?;
+    process_all_inner(window, input_folder, mask, output_folder, invert).await
+}
+
+/// Called from "Criar Molde" — receives the mask as a base64 PNG, no temp file needed.
+#[tauri::command]
+async fn process_all_from_mask_b64(
+    window: tauri::WebviewWindow,
+    input_folder: String,
+    mask_b64: String,
+    output_folder: String,
+    invert: bool,
+) -> Result<ProcessResult, String> {
+    let bytes = general_purpose::STANDARD
+        .decode(&mask_b64)
+        .map_err(|e| format!("Erro ao decodificar molde: {}", e))?;
+    let mask = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Erro ao carregar molde: {}", e))?;
+    process_all_inner(window, input_folder, mask, output_folder, invert).await
 }
 
 // ── Image info / file utils ───────────────────────────────────
@@ -281,6 +314,33 @@ fn save_mask_png(base64_data: String, output_path: String) -> Result<(), String>
 }
 
 #[tauri::command]
+fn save_text_file(content: String, path: String) -> Result<(), String> {
+    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pick_json_save_path(default_name: String) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_file_name(&default_name)
+        .add_filter("Seleção JSON", &["json"])
+        .save_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_json_file() -> Option<String> {
+    rfd::FileDialog::new()
+        .add_filter("Seleção JSON", &["json"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     std::process::Command::new("explorer").arg(&path).spawn().map_err(|e| e.to_string())?;
@@ -302,10 +362,16 @@ pub fn run() {
             get_image_base64_full,
             get_image_info,
             preview_masked,
+            preview_masked_b64,
             process_all,
+            process_all_from_mask_b64,
             open_in_explorer,
             pick_save_path,
             save_mask_png,
+            save_text_file,
+            load_text_file,
+            pick_json_save_path,
+            pick_json_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

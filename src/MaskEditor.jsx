@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 
 // Screen-pixel sizes (constant regardless of zoom)
 const PX_STROKE_PATH   = 2.5
@@ -31,7 +32,7 @@ function tracePath(ctx, segs, close) {
   }
 }
 
-export function MaskEditor({ onMaskSaved }) {
+export function MaskEditor({ onMaskSaved, inputFolder = '', outputFolder = '', invert = false, onProcessComplete, onMaskChange }) {
   const canvasRef  = useRef(null)
   const wrapRef    = useRef(null)
   const rafRef     = useRef(null)
@@ -62,6 +63,10 @@ export function MaskEditor({ onMaskSaved }) {
   const [drawMode,     setDrawMode]     = useState('mask')
   const [closed,       setClosed]       = useState(false)
   const [segCount,     setSegCount]     = useState(0)
+  const [selectionFile,  setSelectionFile]  = useState('')
+  const [autoProcessing, setAutoProcessing] = useState(false)
+  const [autoProgress,   setAutoProgress]   = useState({ current: 0, total: 0, filename: '' })
+  const [autoResult,     setAutoResult]     = useState(null)
   const [targetOp,     setTargetOp]     = useState(0.85)
   const [templateOp,   setTemplateOp]   = useState(0.50)
   const [showTarget,   setShowTarget]   = useState(true)
@@ -368,6 +373,78 @@ export function MaskEditor({ onMaskSaved }) {
     return () => canvas.removeEventListener('wheel', onWheel)
   }, [])
 
+  // ── Generate mask as base64 (shared by export + auto-process) ──
+  const generateMaskB64 = useCallback(() => {
+    const W = dims.w, H = dims.h
+    const off = document.createElement('canvas'); off.width = W; off.height = H
+    const ctx = off.getContext('2d')
+    const { mask, region } = S.current
+
+    if (region.segs.length > 2 && region.closed) {
+      // Outside region → preserved (white). Inside region → only mask shape kept.
+      // If no mask drawn, the region itself becomes the shape.
+      ctx.fillStyle = 'white'; ctx.fillRect(0, 0, W, H)
+      // Punch the region transparent with destination-out (WebView2 ignores
+      // the clip on clearRect, which would wipe the whole canvas).
+      ctx.save()
+      ctx.globalCompositeOperation = 'destination-out'
+      tracePath(ctx, region.segs, true); ctx.fill()
+      ctx.restore()
+      // Fill the kept shape (clipped to the region).
+      ctx.save()
+      tracePath(ctx, region.segs, true); ctx.clip()
+      const shapeSegs = (mask.segs.length > 2 && mask.closed) ? mask.segs : region.segs
+      tracePath(ctx, shapeSegs, true)
+      ctx.fillStyle = 'white'; ctx.fill()
+      ctx.restore()
+    } else {
+      tracePath(ctx, mask.segs, true)
+      ctx.fillStyle = 'white'; ctx.fill()
+    }
+    return off.toDataURL('image/png').split(',')[1]
+  }, [dims])
+
+  // ── Emit the current mask to the app (live molde) ──
+  const emitMaskChange = useCallback(() => {
+    if (!onMaskChange) return
+    const { mask, region } = S.current
+    const hasShape = (mask.closed && mask.segs.length > 2) ||
+                     (region.closed && region.segs.length > 2)
+    onMaskChange(hasShape ? generateMaskB64() : null)
+  }, [onMaskChange, generateMaskB64])
+
+  // ── Auto-process: runs when a path is closed if folders are ready ──
+  const triggerAutoProcess = useCallback(async () => {
+    if (!inputFolder || !outputFolder) return
+    const { mask, region } = S.current
+    const hasShape = (mask.closed && mask.segs.length > 2) ||
+                     (region.closed && region.segs.length > 2)
+    if (!hasShape) return
+
+    const b64 = generateMaskB64()
+    setAutoProcessing(true)
+    setAutoResult(null)
+    setAutoProgress({ current: 0, total: 0, filename: '' })
+
+    const unlisten = await listen('progress', e => setAutoProgress(e.payload))
+    try {
+      const result = await invoke('process_all_from_mask_b64', {
+        inputFolder,
+        maskB64: b64,
+        outputFolder,
+        invert,
+      })
+      setAutoResult(result)
+      if (onProcessComplete) onProcessComplete(result)
+    } catch (err) {
+      console.error('Auto-process error:', err)
+      setAutoResult({ processed: 0, errors: [String(err)] })
+    } finally {
+      unlisten()
+      setAutoProcessing(false)
+    }
+  }, [inputFolder, outputFolder, invert, generateMaskB64, onProcessComplete])
+
   // ── Mouse events ─────────────────────────────────────────
   const onMouseDown = e => {
     if (e.button===1 || (e.button===0 && spaceRef.current)) {
@@ -385,7 +462,7 @@ export function MaskEditor({ onMaskSaved }) {
       if (!h) {
         if (isInsideActivePath(pos)) {
           pushHistory()
-          S.current.movingAll = { startX: pos.x, startY: pos.y, origSegs: clone(act.segs) }
+          S.current.movingAll = { startX: pos.x, startY: pos.y, origSegs: clone(act.segs), axisLock: null }
         }
         return
       }
@@ -393,7 +470,7 @@ export function MaskEditor({ onMaskSaved }) {
       pushHistory(); S.current.moving = h; return
     }
 
-    if (nearFirst(pos)) { pushHistory(); act.closed=true; setClosed(true); return }
+    if (nearFirst(pos)) { pushHistory(); act.closed=true; setClosed(true); emitMaskChange(); triggerAutoProcess(); return }
 
     if (e.altKey) {
       const h = hitTest(pos)
@@ -428,7 +505,27 @@ export function MaskEditor({ onMaskSaved }) {
 
     if (S.current.movingAll) {
       const mv = S.current.movingAll
-      const dx = pos.x - mv.startX, dy = pos.y - mv.startY
+
+      // Shift released mid-drag: re-base so there's no position jump
+      if (!e.shiftKey && mv.axisLock) {
+        mv.origSegs = clone(act.segs)
+        mv.startX = pos.x; mv.startY = pos.y
+        mv.axisLock = null
+      }
+
+      let dx = pos.x - mv.startX, dy = pos.y - mv.startY
+
+      if (e.shiftKey) {
+        // Determine axis lock once movement exceeds 5 screen pixels
+        if (!mv.axisLock) {
+          const threshold = 5 / viewRef.current.scale
+          if (Math.abs(dx) > threshold || Math.abs(dy) > threshold)
+            mv.axisLock = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y'
+        }
+        if (mv.axisLock === 'x') dy = 0
+        else if (mv.axisLock === 'y') dx = 0
+      }
+
       act.segs.forEach((seg, i) => {
         const orig = mv.origSegs[i]
         seg.x = orig.x + dx; seg.y = orig.y + dy
@@ -464,10 +561,12 @@ export function MaskEditor({ onMaskSaved }) {
   }
 
   const onMouseUp = () => {
+    const wasEditing = !!(S.current.moving || S.current.movingAll)
     panRef.current.active = false; S.current.placing = false
     S.current.moving = null; S.current.movingAll = null
     const cv = canvasRef.current
     if (cv) cv.style.cursor = spaceRef.current ? 'grab' : 'crosshair'
+    if (wasEditing && active().closed) emitMaskChange()
   }
 
   // ── Keyboard ─────────────────────────────────────────────
@@ -478,7 +577,7 @@ export function MaskEditor({ onMaskSaved }) {
       if ((e.ctrlKey||e.metaKey) && e.key==='z') { e.preventDefault(); undo(); return }
       if (e.key==='Escape') { resetActive(); return }
       if (e.key==='Enter' && !active().closed && active().segs.length>=3) {
-        pushHistory(); active().closed=true; setClosed(true); return
+        pushHistory(); active().closed=true; setClosed(true); emitMaskChange(); triggerAutoProcess(); return
       }
       if (e.key==='Backspace' && !active().closed && !S.current.placing) {
         if (!active().segs.length) return
@@ -488,7 +587,7 @@ export function MaskEditor({ onMaskSaved }) {
     const up = e => { S.current.alt=e.altKey; if(e.key===' ')spaceRef.current=false }
     window.addEventListener('keydown',dn); window.addEventListener('keyup',up)
     return () => { window.removeEventListener('keydown',dn); window.removeEventListener('keyup',up) }
-  }, [undo])
+  }, [undo, triggerAutoProcess, emitMaskChange])
 
   // ── Mode switch ──────────────────────────────────────────
   const switchMode = mode => {
@@ -527,36 +626,41 @@ export function MaskEditor({ onMaskSaved }) {
     setZoomPct(Math.round(ns*100))
   }
 
+  // ── Save / Load selection ────────────────────────────────
+  const saveSelection = async () => {
+    const data = JSON.stringify({
+      mask:   { segs: clone(S.current.mask.segs),   closed: S.current.mask.closed },
+      region: { segs: clone(S.current.region.segs), closed: S.current.region.closed },
+    })
+    const path = await invoke('pick_json_save_path', { defaultName: 'selecao.json' })
+    if (!path) return
+    await invoke('save_text_file', { content: data, path })
+    setSelectionFile(path.split(/[\\/]/).pop())
+  }
+
+  const loadSelection = async () => {
+    const path = await invoke('pick_json_file')
+    if (!path) return
+    try {
+      const content = await invoke('load_text_file', { path })
+      const data = JSON.parse(content)
+      pushHistory()
+      if (data.mask)   S.current.mask   = { segs: data.mask.segs   || [], closed: !!data.mask.closed }
+      if (data.region) S.current.region = { segs: data.region.segs || [], closed: !!data.region.closed }
+      S.current.placing = false; S.current.moving = null; S.current.movingAll = null
+      const a = active()
+      setClosed(a.closed); setSegCount(a.segs.length)
+      setSelectionFile(path.split(/[\\/]/).pop())
+    } catch (e) { console.error('Erro ao carregar seleção:', e) }
+  }
+
   // ── Export ───────────────────────────────────────────────
   const exportMask = async () => {
-    const W=dims.w, H=dims.h
-    const off=document.createElement('canvas'); off.width=W; off.height=H
-    const ctx=off.getContext('2d')
-    const maskSegs   = S.current.mask.segs
-    const regionSegs = S.current.region.segs
-
-    if (regionSegs.length > 2 && S.current.region.closed) {
-      // Outside region: preserve (white). Inside region: apply mask shape.
-      ctx.fillStyle='white'; ctx.fillRect(0,0,W,H)
-      // Clip to region, clear it, then fill mask shape
-      ctx.save()
-      tracePath(ctx, regionSegs, true); ctx.clip()
-      ctx.clearRect(0,0,W,H)
-      if (maskSegs.length > 2) {
-        tracePath(ctx, maskSegs, true)
-        ctx.fillStyle='white'; ctx.fill()
-      }
-      ctx.restore()
-    } else {
-      tracePath(ctx, maskSegs, true)
-      ctx.fillStyle='white'; ctx.fill()
-    }
-
-    const b64=off.toDataURL('image/png').split(',')[1]
-    const savePath=await invoke('pick_save_path',{defaultName:'molde.png'})
-    if(!savePath) return
-    await invoke('save_mask_png',{base64Data:b64,outputPath:savePath})
-    if(onMaskSaved) onMaskSaved(savePath)
+    const b64 = generateMaskB64()
+    const savePath = await invoke('pick_save_path', { defaultName: 'molde.png' })
+    if (!savePath) return
+    await invoke('save_mask_png', { base64Data: b64, outputPath: savePath })
+    if (onMaskSaved) onMaskSaved(savePath)
   }
 
   const canExport = S.current?.mask?.segs?.length > 2 && S.current?.mask?.closed
@@ -604,6 +708,18 @@ export function MaskEditor({ onMaskSaved }) {
           )}
         </div>
 
+        {/* Save / load selection row */}
+        <div className="mask-hint-row" style={{ borderTop: 'none', paddingTop: 0, marginTop: 0 }}>
+          <div className="mask-btns">
+            <button className="btn-reset-mask" onClick={saveSelection} title="Salvar caminhos editáveis como .json">
+              💾 {selectionFile || 'Salvar seleção'}
+            </button>
+            <button className="btn-reset-mask" onClick={loadSelection} title="Carregar seleção salva anteriormente">
+              📂 Carregar
+            </button>
+          </div>
+        </div>
+
         {/* Mode toggle + hint + buttons */}
         <div className="mask-hint-row">
           <div className="mode-toggle">
@@ -618,7 +734,12 @@ export function MaskEditor({ onMaskSaved }) {
           </div>
           <span className="mask-hint">{hints[drawMode]}</span>
           <div className="mask-btns">
-            {canExport && <button className="btn-export-mask" onClick={exportMask}>Salvar molde</button>}
+            {closed && segCount > 2 && inputFolder && outputFolder && !autoProcessing && (
+              <button className="btn-export-mask" onClick={triggerAutoProcess} title="Aplicar o molde em todos os PNGs da pasta de entrada">
+                ▶ Processar agora
+              </button>
+            )}
+            {canExport && <button className="btn-reset-mask" onClick={exportMask}>Salvar molde</button>}
             <button className="btn-reset-mask" onClick={resetActive}>Resetar</button>
             <button className="btn-reset-mask" onClick={resetAll} title="Resetar tudo (máscara + região)">✕ Tudo</button>
           </div>
@@ -650,6 +771,38 @@ export function MaskEditor({ onMaskSaved }) {
         <button className="zoom-btn" onClick={() => zoomAt(1.25)}>+</button>
         <button className="zoom-btn zoom-fit" onClick={fitView} title="Encaixar na tela">⊡</button>
       </div>
+
+      {/* ── Auto-process feedback ── */}
+      {(autoProcessing || autoResult) && (
+        <div style={{ display:'flex', flexDirection:'column', gap:4, padding:'4px 2px', flexShrink:0 }}>
+          {autoProcessing && (
+            <>
+              <div style={{ height:4, background:'var(--border)', borderRadius:2, overflow:'hidden' }}>
+                <div style={{
+                  width: autoProgress.total ? `${Math.round(autoProgress.current/autoProgress.total*100)}%` : '0%',
+                  height:'100%', background:'var(--accent)', borderRadius:2, transition:'width .1s'
+                }}/>
+              </div>
+              <span style={{ fontSize:11, color:'var(--text-dim)' }}>
+                ⚙ Processando… {autoProgress.current}/{autoProgress.total}
+                {autoProgress.filename ? ` — ${autoProgress.filename}` : ''}
+              </span>
+            </>
+          )}
+          {autoResult && !autoProcessing && (
+            <span style={{ fontSize:12, color: autoResult.errors?.length ? 'var(--err)' : 'var(--ok)' }}>
+              {autoResult.errors?.length
+                ? `⚠ ${autoResult.processed} ok · ${autoResult.errors.length} erro(s)`
+                : `✓ ${autoResult.processed} arquivo(s) processado(s) → pasta de saída`}
+            </span>
+          )}
+        </div>
+      )}
+      {(!inputFolder || !outputFolder) && closed && segCount > 2 && !autoProcessing && (
+        <span style={{ fontSize:11, color:'var(--text-dim)', padding:'2px 0' }}>
+          ℹ Defina {!inputFolder && !outputFolder ? 'as pastas de entrada e saída' : !inputFolder ? 'a pasta de entrada' : 'a pasta de saída'} na barra lateral para processar automaticamente
+        </span>
+      )}
 
       <div className="mask-legend">
         <span><span style={{color:MASK_COLOR}}>●</span> máscara</span>

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { MaskEditor } from './MaskEditor'
+import { MoldeMasker } from './MoldeMasker'
 import './App.css'
 
 const MAX_GRID = 200
@@ -9,57 +10,91 @@ const MAX_GRID = 200
 // ── Zoomable image with wheel zoom + drag pan ────────────────
 function ZoomableImage({ src, alt = '', checker = false }) {
   const containerRef = useRef(null)
-  const natRef = useRef({ w: 0, h: 0 })
-  const [tf, setTf] = useState(null)
+  const [natSrc, setNatSrc] = useState(null)       // {src, w, h} natural size tied to its src
+  const [size, setSize] = useState({ w: 0, h: 0 }) // container size {w,h}
+  const [tf, setTf] = useState(null)               // transform {scale,x,y}
+  const userZoomed = useRef(false)
   const panning = useRef(false)
   const lastMouse = useRef({ x: 0, y: 0 })
+  const prevSrc = useRef(src)
 
-  const computeFit = useCallback(() => {
-    const c = containerRef.current
-    if (!c || !natRef.current.w) return null
-    const cw = c.clientWidth, ch = c.clientHeight
-    const { w: iw, h: ih } = natRef.current
-    const scale = Math.min(cw / iw, ch / ih) * 0.95
-    return { scale, x: (cw - iw * scale) / 2, y: (ch - ih * scale) / 2 }
-  }, [])
-
-  const fit = useCallback(() => { const t = computeFit(); if (t) setTf(t) }, [computeFit])
-
-  useEffect(() => { setTf(null); natRef.current = { w: 0, h: 0 } }, [src])
-
-  const onImgLoad = e => {
-    natRef.current = { w: e.target.naturalWidth, h: e.target.naturalHeight }
-    fit()
+  // Reset transform synchronously when src changes. Done during render (not in an
+  // effect) so it can't race with the new image's onLoad firing early for cached
+  // data URLs — which previously wiped the captured size and broke zoom.
+  if (prevSrc.current !== src) {
+    prevSrc.current = src
+    setTf(null)
+    userZoomed.current = false
   }
 
+  // Natural size is only valid when it belongs to the current src.
+  const nat = natSrc && natSrc.src === src ? natSrc : null
+
+  // Track container size — fires on mount, on resize, and crucially when the
+  // element goes from display:none (0×0) to visible (tab switch) in WebView2.
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const measure = () => {
+      const r = el.getBoundingClientRect()
+      setSize(s => (s.w === r.width && s.h === r.height ? s : { w: r.width, h: r.height }))
+    }
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    measure()
+    return () => ro.disconnect()
+  }, [])
+
+  const computeFit = useCallback(() => {
+    if (!nat || !size.w || !size.h) return null
+    const scale = Math.min(size.w / nat.w, size.h / nat.h) * 0.95
+    return { scale, x: (size.w - nat.w * scale) / 2, y: (size.h - nat.h * scale) / 2 }
+  }, [nat, size])
+
+  // Auto-fit whenever both dims are known and the user hasn't manually zoomed.
+  // Reactive on nat+size, so no render-timing races.
+  useEffect(() => {
+    if (userZoomed.current) return
+    const t = computeFit()
+    if (t) setTf(t)
+  }, [computeFit])
+
+  const fit = () => { userZoomed.current = false; const t = computeFit(); if (t) setTf(t) }
+
+  const onImgLoad = e => setNatSrc({ src, w: e.target.naturalWidth, h: e.target.naturalHeight })
+
+  // Wheel zoom (rebinds when computeFit changes so the closure stays fresh)
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
     const handler = e => {
       e.preventDefault()
-      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
       const rect = el.getBoundingClientRect()
       const cx = e.clientX - rect.left, cy = e.clientY - rect.top
+      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
       setTf(prev => {
-        if (!prev) return prev
-        const ns = Math.max(0.05, Math.min(64, prev.scale * factor))
-        const r = ns / prev.scale
-        return { scale: ns, x: cx - (cx - prev.x) * r, y: cy - (cy - prev.y) * r }
+        const base = prev ?? computeFit()
+        if (!base) return prev
+        userZoomed.current = true
+        const ns = Math.max(0.05, Math.min(64, base.scale * factor))
+        const r = ns / base.scale
+        return { scale: ns, x: cx - (cx - base.x) * r, y: cy - (cy - base.y) * r }
       })
     }
     el.addEventListener('wheel', handler, { passive: false })
     return () => el.removeEventListener('wheel', handler)
-  }, [])
+  }, [computeFit])
 
   const zoomBy = factor => {
-    const c = containerRef.current
-    if (!c) return
-    const cx = c.clientWidth / 2, cy = c.clientHeight / 2
+    const el = containerRef.current
     setTf(prev => {
-      if (!prev) return prev
-      const ns = Math.max(0.05, Math.min(64, prev.scale * factor))
-      const r = ns / prev.scale
-      return { scale: ns, x: cx - (cx - prev.x) * r, y: cy - (cy - prev.y) * r }
+      const base = prev ?? computeFit()
+      if (!base) return prev
+      userZoomed.current = true
+      const cx = el ? el.clientWidth / 2 : base.x, cy = el ? el.clientHeight / 2 : base.y
+      const ns = Math.max(0.05, Math.min(64, base.scale * factor))
+      const r = ns / base.scale
+      return { scale: ns, x: cx - (cx - base.x) * r, y: cy - (cy - base.y) * r }
     })
   }
 
@@ -75,11 +110,11 @@ function ZoomableImage({ src, alt = '', checker = false }) {
   const zoomPct = tf ? Math.round(tf.scale * 100) : 100
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+    <div style={{ position: 'absolute', inset: 0 }}>
       <div
         ref={containerRef}
         className={checker ? 'checker' : ''}
-        style={{ width: '100%', height: '100%', overflow: 'hidden', cursor: 'grab', position: 'relative' }}
+        style={{ position: 'absolute', inset: 0, overflow: 'hidden', cursor: 'grab' }}
         onMouseDown={onDown}
         onMouseMove={onMove}
         onMouseUp={onUp}
@@ -106,7 +141,7 @@ function ZoomableImage({ src, alt = '', checker = false }) {
         )}
         {!src && <div className="empty-state" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{alt || '—'}</div>}
       </div>
-      {tf && (
+      {src && (
         <div className="zoom-bar">
           <button className="zoom-btn" onClick={() => zoomBy(1 / 1.25)}>−</button>
           <span className="zoom-pct">{zoomPct}%</span>
@@ -174,6 +209,7 @@ export default function App() {
   const [maskB64, setMaskB64] = useState(null)
   const [maskFullB64, setMaskFullB64] = useState(null)
   const [selectedFullB64, setSelectedFullB64] = useState(null)
+  const [liveMaskB64, setLiveMaskB64] = useState(null)  // in-memory molde from "Criar Molde"
 
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [previewB64, setPreviewB64] = useState(null)
@@ -237,16 +273,20 @@ export default function App() {
       .catch(console.error)
   }, [selectedIdx, inputImages])
 
-  // generate preview on selection or mask change
+  // generate preview on selection or mask change.
+  // The live in-memory molde (from "Criar Molde") takes priority over a saved file.
   useEffect(() => {
     const img = inputImages[selectedIdx]
-    if (!img || !maskPath) { setPreviewB64(null); return }
+    if (!img || (!liveMaskB64 && !maskPath)) { setPreviewB64(null); return }
     previewAbort.current = true
     setPreviewLoading(true)
     setPreviewB64(null)
     const abortKey = {}
     previewAbort.current = abortKey
-    invoke('preview_masked', { inputPath: img.path, maskPath, invert })
+    const req = liveMaskB64
+      ? invoke('preview_masked_b64', { inputPath: img.path, maskB64: liveMaskB64, invert })
+      : invoke('preview_masked',     { inputPath: img.path, maskPath, invert })
+    req
       .then(b64 => {
         if (previewAbort.current !== abortKey) return
         setPreviewB64(`data:image/png;base64,${b64}`)
@@ -255,7 +295,7 @@ export default function App() {
       .finally(() => {
         if (previewAbort.current === abortKey) setPreviewLoading(false)
       })
-  }, [selectedIdx, maskPath, inputImages, invert])
+  }, [selectedIdx, maskPath, inputImages, invert, liveMaskB64])
 
   const selectInput = async () => {
     const path = await invoke('pick_folder')
@@ -273,7 +313,7 @@ export default function App() {
   }
 
   const process = async () => {
-    if (!inputFolder || !maskPath || !outputFolder) return
+    if (!inputFolder || !outputFolder || (!maskPath && !liveMaskB64)) return
     setProcessing(true)
     setResult(null)
     setOutputImages([])
@@ -281,7 +321,9 @@ export default function App() {
 
     const unlisten = await listen('progress', e => setProgress(e.payload))
     try {
-      const r = await invoke('process_all', { inputFolder, maskPath, outputFolder, invert })
+      const r = liveMaskB64
+        ? await invoke('process_all_from_mask_b64', { inputFolder, maskB64: liveMaskB64, outputFolder, invert })
+        : await invoke('process_all', { inputFolder, maskPath, outputFolder, invert })
       setResult(r)
 
       const paths = await invoke('list_pngs', { folder: outputFolder })
@@ -300,7 +342,7 @@ export default function App() {
     }
   }
 
-  const canProcess = !!(inputFolder && maskPath && outputFolder && inputImages.length > 0 && !processing)
+  const canProcess = !!(inputFolder && (maskPath || liveMaskB64) && outputFolder && inputImages.length > 0 && !processing)
   const pct = progress.total ? Math.round((progress.current / progress.total) * 100) : 0
 
   return (
@@ -410,10 +452,10 @@ export default function App() {
             )}
           </div>
 
-          {/* Template tab — full height, zoomable */}
-          <div style={{ flex: 1, display: tab === 'template' ? 'flex' : 'none', overflow: 'hidden', minHeight: 0 }}>
+          {/* Template tab — region masking pen tool over the molde */}
+          <div style={{ flex: 1, display: tab === 'template' ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden', minHeight: 0, padding: '12px 12px 6px' }}>
             {maskFullB64
-              ? <ZoomableImage src={maskFullB64} alt="Molde" checker />
+              ? <MoldeMasker moldeB64={maskFullB64} onRegionChange={setLiveMaskB64} />
               : <div className="empty-state" style={{ width: '100%' }}>Selecione o PNG molde</div>
             }
           </div>
@@ -423,7 +465,7 @@ export default function App() {
             <div className="before-after" style={{ flex: 1, minHeight: 0, padding: '8px 12px 0' }}>
               <div className="ba-item" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span className="ba-label">Original</span>
-                <div style={{ flex: 1, minHeight: 0, borderRadius: 8, overflow: 'hidden' }}>
+                <div style={{ flex: 1, minHeight: 0, borderRadius: 8, overflow: 'hidden', position: 'relative' }}>
                   <ZoomableImage
                     src={selectedFullB64}
                     alt="Selecione uma imagem de entrada"
@@ -464,6 +506,9 @@ export default function App() {
           {/* Always mounted — preserves drawing state between tab switches */}
           <div style={{ flex: 1, display: tab === 'draw' ? 'flex' : 'none', flexDirection: 'column', overflow: 'hidden', minHeight: 0, padding: '12px 12px 6px' }}>
             <MaskEditor
+              inputFolder={inputFolder}
+              outputFolder={outputFolder}
+              invert={invert}
               onMaskSaved={(path) => {
                 setMaskPath(path)
                 invoke('get_image_base64', { path })
@@ -473,6 +518,20 @@ export default function App() {
                   .then(b64 => setMaskFullB64(`data:image/png;base64,${b64}`))
                   .catch(console.error)
                 setTab('template')
+              }}
+              onProcessComplete={async (result) => {
+                setResult(result)
+                if (!outputFolder) return
+                try {
+                  const paths = await invoke('list_pngs', { folder: outputFolder })
+                  const imgs = []
+                  for (const path of paths.slice(0, MAX_GRID)) {
+                    const b64 = await invoke('get_image_thumbnail', { path, maxSize: 160 })
+                    imgs.push({ path, thumbnail: `data:image/png;base64,${b64}` })
+                  }
+                  setOutputImages(imgs)
+                  setTab('output')
+                } catch (e) { console.error(e) }
               }}
             />
           </div>
